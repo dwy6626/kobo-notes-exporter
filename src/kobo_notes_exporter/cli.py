@@ -8,6 +8,10 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 from xml.etree import ElementTree as ET
 
+# Chapter sort key: (spine index, TOC index).
+ChapterOrder = Tuple[int, int]
+NO_TOC_INDEX = -1
+
 
 def clean_text(value: Optional[str]) -> str:
     if value is None:
@@ -345,31 +349,58 @@ def load_chapter_map(conn: sqlite3.Connection, volume_ids: Set[str]) -> Dict[str
 
 def load_chapter_order_map(
     conn: sqlite3.Connection, volume_ids: Set[str]
-) -> Dict[str, Dict[str, int]]:
+) -> Dict[str, Dict[str, ChapterOrder]]:
+    """Map content keys to (spine index, TOC index) sort keys.
+
+    Spine (type=9) and TOC (type=899) rows number VolumeIndex independently, so
+    the two must never be compared directly. The spine index decides the order;
+    the TOC index only separates chapters that share one file.
+    """
     if not volume_ids:
         return {}
 
     placeholders = ",".join(["?"] * len(volume_ids))
     query = f"""
-        SELECT BookID, ContentID, VolumeIndex
+        SELECT BookID, ContentID, ContentType, VolumeIndex
         FROM content
         WHERE BookID IN ({placeholders})
           AND ContentType IN ('9', '899')
     """
 
-    order_map: Dict[str, Dict[str, int]] = {}
-    for book_id, content_id, volume_index in conn.execute(query, tuple(volume_ids)):
+    spine_map: Dict[str, Dict[str, int]] = {}
+    toc_entries: List[Tuple[str, List[str], int]] = []
+    for book_id, content_id, content_type, volume_index in conn.execute(
+        query, tuple(volume_ids)
+    ):
         bid = clean_text(book_id)
         if not bid:
             continue
         try:
-            order_value = int(volume_index)
+            index = int(volume_index)
         except (TypeError, ValueError):
             continue
-        order_map.setdefault(bid, {})
-        for key in content_id_match_keys(content_id):
-            if key not in order_map[bid] or order_value < order_map[bid][key]:
-                order_map[bid][key] = order_value
+        keys = content_id_match_keys(content_id)
+        if str(content_type) == "899":
+            toc_entries.append((bid, keys, index))
+            continue
+        book_spine = spine_map.setdefault(bid, {})
+        for key in keys:
+            book_spine[key] = min(index, book_spine.get(key, index))
+
+    order_map: Dict[str, Dict[str, ChapterOrder]] = {}
+    for bid, keys, toc_index in toc_entries:
+        book_spine = spine_map.get(bid, {})
+        # Fall back to the TOC index only when the file has no spine row.
+        spine_index = next((book_spine[k] for k in keys if k in book_spine), toc_index)
+        order = (spine_index, toc_index)
+        book_order = order_map.setdefault(bid, {})
+        for key in keys:
+            book_order[key] = min(order, book_order.get(key, order))
+
+    for bid, book_spine in spine_map.items():
+        book_order = order_map.setdefault(bid, {})
+        for key, spine_index in book_spine.items():
+            book_order.setdefault(key, (spine_index, NO_TOC_INDEX))
     return order_map
 
 
@@ -581,7 +612,7 @@ def resolve_chapter_title(
 def build_markdown(
     rows,
     chapter_map: Dict[str, Dict[str, str]],
-    chapter_order_map: Dict[str, Dict[str, int]],
+    chapter_order_map: Dict[str, Dict[str, ChapterOrder]],
     epub_toc_map: Dict[str, Dict[str, str]],
     content_index_map: Dict[str, Dict[str, int]],
     toc_title_by_index: Dict[str, Dict[int, str]],
@@ -611,7 +642,7 @@ def build_markdown(
             content_index_map,
             toc_title_by_index,
         )
-        chapter_order = fallback_order_from_content_id(content_id)
+        chapter_order = (fallback_order_from_content_id(content_id), NO_TOC_INDEX)
         for key in match_keys:
             mapped_order = chapter_order_map.get(volume, {}).get(key)
             if mapped_order is not None:
@@ -623,7 +654,7 @@ def build_markdown(
             books[book][chapter_title] = {"order": chapter_order, "quotes": []}
         else:
             old = books[book][chapter_title]["order"]
-            if isinstance(old, int) and chapter_order < old:
+            if chapter_order < old:
                 books[book][chapter_title]["order"] = chapter_order
 
         pos = position_key(clean_text(start_container_path), start_container_child_index, start_offset)
@@ -650,7 +681,7 @@ def build_markdown(
             lines.append("")
 
         sorted_chapters = sorted(
-            chapters.items(), key=lambda item: (item[1].get("order", 10**9), natural_title_key(item[0]))
+            chapters.items(), key=lambda item: (item[1]["order"], natural_title_key(item[0]))
         )
 
         for chapter, payload in sorted_chapters:
